@@ -1,0 +1,144 @@
+# 雙北捷運 YouBike（v2026.12.12-2）
+
+臺北／新北捷運「下一班」＋ YouBike 即時車數的單頁網站，資料來自交通部
+**TDX 運輸資料流通服務平臺**官方 API。與既有雙北公車網站（Taipei-eBus /
+`bus-api-tw` Worker）完全獨立：新 repo、新 Worker，不共用程式、不互相影響。
+
+## 功能（v1）
+
+- **首頁**：通勤收藏卡（localStorage，捷運下一班＋YouBike 車數）、附近捷運站與
+  YouBike（定位；拒絕定位時以臺北車站為預設中心並可搜尋）、營運通告、
+  路線快速入口、熱門站。深／淺色（記住選擇，首次跟隨系統），手機直向優先。
+- **捷運**（TRTC 臺北捷運＋NTMC 新北捷運）：站名搜尋（臺／台正規化、同名轉乘站
+  合併一列）、路線瀏覽（路線色）、車站頁顯示所屬路線、方向一律寫「往終點站」。
+  下一班三層並逐項標示來源：
+  1. LiveBoard 有資料 →「列車進站中」（即時看板）
+  2. StationTimeTable 推導下一班發車（含跨午夜深夜班次、末班後指向明日首班）
+  3. 無站別時刻表（如文湖線）→ Frequency 班距推估，誠實標示「班距推估」
+  另顯示首末班與營運通告。
+- **推估列車位置**（路線頁站序條）：依起站發車時刻＋S2STravelTime 站間行駛／
+  停靠秒數推估列車目前在哪兩站之間，LiveBoard 進站中的站以「進站中（即時看板）」
+  校正標示。**UI 明確標示「依時刻表推估，非即時 GPS」**。無時刻表路線只顯示
+  班距、不畫推估列車。
+- **YouBike**（Taipei＋NewTaipei）：站名搜尋、附近查詢（距離排序）、可借／可還
+  數量（含電輔車數，若資料有提供）、沒車／滿站／車輛很少／暫停營運狀態色、收藏。
+- **跨運具**：捷運車站頁顯示出站附近 YouBike 即時車數；YouBike 站頁顯示最近
+  捷運站。Leaflet 地圖標記。
+- **錯誤分流**：查無資料與「資料來源忙碌」嚴格分開；忙碌時自動重試一次、
+  保留舊畫面，絕不把忙碌誤報成查無（公車站學到的教訓）。
+
+## 為什麼「下一班」不能只靠 LiveBoard（重要限制）
+
+TDX `LiveBoard` 只支援 TRTC／KRTC／TYMC／KLRT；且 **TRTC 只列即將進站的列車**
+（`EstimateTime` 恆為 0、單位分鐘），大多數站當下不在清單內是正常現象、不是
+錯誤。NTMC 完全不支援 LiveBoard（Worker 直接擋下並回明確說明）。所以下一班
+以站別時刻表推導為主、LiveBoard 為校正、班距為 fallback。
+
+## 真即時列車位置（v2 候選，需另申請）
+
+TDX 的 `LivePosition` 只支援高雄輕軌（KLRT），TRTC／NTMC 會回 400，
+**沒有列車 GPS 座標**，所以 v1 只能做時刻表推估。
+臺北捷運公司自家 API 有「列車位置（以車號查下一站與剩餘時間）」
+「列車到站倒數」「車廂擁擠度」，但需另外申請會員與金鑰，不在本次 TDX 範圍。
+若之後申請到，可作為 v2：Worker 加一條北捷 API proxy（金鑰一樣放 Secret），
+站序條改用真實到站倒數校正推估位置，並加上擁擠度顯示。
+
+## 架構
+
+```
+index.html（GitHub Pages 單檔前端，Leaflet 地圖）
+   │  GET /api/metro/...  /api/bike/...
+worker/src/index.js（Cloudflare Worker：metro-bike-api-tw）
+   │  TDX token（Secret）+ 白名單 + 快取 + stale fallback
+TDX 官方 API（tdx.transportdata.tw）
+```
+
+Worker 白名單（其餘一律 400/404，不當開放跳板）：
+
+- Metro：`Station / Line / StationOfLine / LiveBoard（僅 TRTC）/ Alert /
+  StationTimeTable / FirstLastTimetable / Frequency / ODFare / S2STravelTime`
+  × 系統 `TRTC / NTMC`
+- Bike：`Station / Availability` × 城市 `Taipei / NewTaipei`
+- 參數：僅 `$filter`（限定形式）、`$spatialFilter=nearby(lat,lon,m)`、
+  `$top`（1–2000）、`$format`
+- 快取：靜態資料 6 小時、Alert 10 分鐘、LiveBoard 15 秒、YouBike 車數 30 秒；
+  上游 429/5xx 時回 stale 副本（即時資料最多 10 分鐘、靜態最多 1 天），
+  沒有副本才回明確錯誤。TDX token 跨 isolate 快取＋退避重試（比照 `bus-api-tw`
+  已驗證模式）。
+- CORS：只允許 `ALLOWED_ORIGINS`（預設 `https://cpmrm.github.io`）。
+
+## 部署步驟（Chang 照做即可）
+
+> 全程不碰 `bus-api-tw` 與 `tg-order-bot` 兩個既有 Worker。
+
+1. **建 GitHub repo**：在 GitHub 建公開 repo `CPMRm/Taipei-Metro-Bike`，
+   把本專案的 `index.html`、`manifest.json`、`sw.js`、`icon.svg`、`README.md`
+   （要的話連 `worker/`、`test/`）推上去。
+2. **開 GitHub Pages**：repo → Settings → Pages → Source 選 `main` 分支根目錄。
+   網址會是 `https://cpmrm.github.io/Taipei-Metro-Bike/`。
+3. **建新 Cloudflare Worker**：Cloudflare 後台 → Workers → Create →
+   名稱填 `metro-bike-api-tw`，把 `worker/src/index.js` 全文貼上並 Deploy。
+   （或本機 `cd worker && npx wrangler deploy`。）
+4. **加 Secret 與變數**（在新 Worker 的 Settings → Variables and Secrets）：
+   - Secret：`TDX_CLIENT_ID`、`TDX_CLIENT_SECRET`（用你既有的 TDX 金鑰即可，
+     值只貼在 Cloudflare，不要貼進程式或聊天）
+   - Variable：`ALLOWED_ORIGINS` = `https://cpmrm.github.io`
+5. **改前端 API 網址那一行**：`index.html` 最上方
+   `const API_BASE = 'https://metro-bike-api-tw.example.workers.dev/api';`
+   改成你的 Worker 網址（例如
+   `https://metro-bike-api-tw.<你的子網域>.workers.dev/api`），commit 上去。
+6. **驗證**：先開 `https://<worker>/health` 應回
+   `{"ok":true,"service":"metro-bike-api-tw"}`，再開 Pages 網站搜「板橋」。
+
+### 本機預覽／測試
+
+- 不部署也能看版面：本機開靜態伺服器後加 `?demo=1`
+  （例：`python3 -m http.server 8000` → `http://localhost:8000/?demo=1`），
+  畫面會明確標示「示範資料模式」，數字不是真的。
+- 接真實 Worker 本機測：`?api=https://<worker>/api`，並暫時把
+  `http://localhost:8000` 加進 Worker 的 `ALLOWED_ORIGINS`，測完移除。
+- 單元測試：`npm test`（Worker mock TDX＋前端純邏輯，21 項）。
+
+## 真實資料驗證（2026-12-12，經已部署 Worker 循序查詢）
+
+- StationTimeTable TRTC/NTMC：`ServiceDay` 同時有 `ServiceTag`（平日/假日）與星期布林；
+  `Timetables[].DepartureTime` 為 "HH:MM"（NTMC 另有 ArrivalTime）；同站同方向可有多個終點
+  （全程車＋區間車，如 BL12 往頂埔/亞東醫院/南港展覽館/昆陽，昆陽僅平日）。
+  **終點站 ID 欄位 TDX 拼成 `DestinationStaionID`（少一個 t）**，前端已相容兩種拼法。
+- 文湖線 BR01 StationTimeTable 回空陣列，確認無站別時刻表，走 Frequency 班距 fallback；
+  BR 班距實測存在（尖峰 2–4 分、離峰 4–10 分、23:00 後 12 分）。
+- S2STravelTime：包裝形狀 `[{LineID, RouteID, TravelTimes:[...]}]`，同線多 RouteID；
+  `RunTime`/`StopTime` 為秒，StopTime 是 FromStation 停靠秒數（起站段為 0）。
+- Frequency：`Headways[{StartTime,EndTime,MinHeadwayMins,MaxHeadwayMins}]`，末段 EndTime "00:00"。
+- FirstLastTimetable：`FirstTrainTime`/`LastTrainTime`，同樣是 `DestinationStaionID` 拼法。
+- Line：`LineColor` 帶 `#`；StationOfLine 無 LineName（前端由 Line 資料補），Stations 含 Sequence。
+- Alert：正常營運回 `{Alerts:[{Title:"正常營運",Status:1}]}`，前端已濾掉不當通告顯示。
+- LiveBoard 進站中列車 `ServiceStatus=0`，前端只看 EstimateTime、不以 ServiceStatus 過濾。
+- YouBike 雙北：Station/Availability 欄位相符，站名帶 `YouBike2.0_` 前綴（顯示時去掉），
+  電輔明細 `AvailableRentBikesDetail{ElectricBikes}` 存在。
+
+## 待真實資料實測清單（部署後確認）
+
+以下欄位是依 TDX 文件與社群 SDK 文件（tdx-taiwan docs/metro.md 等）撰寫、
+程式已做防禦性處理，但**尚未用真實 TDX 資料驗證**：
+
+- TRTC `StationTimeTable` 實際欄位形狀（`ServiceDay` 星期布林 vs `ServiceTag`、
+  `Timetables[].DepartureTime`），以及文湖線確實無站別時刻表。
+- NTMC 各 endpoint 資料完整度（時刻表／首末班／班距／Alert 是否都有；
+  Alert 文件只列 TRTC 等系統，NTMC 可能無通告，前端只查 TRTC 通告）。
+- `S2STravelTime` 實際形狀（扁平陣列 vs `TravelTimes` 包裝、
+  `RunTime`/`TravelTime`/`StopTime` 欄位名）— 推估列車位置準確度取決於此。
+- `Frequency` 的 `Headways` 欄位形狀與時段切分。
+- `Alert` wrapper（`{Alerts:[...]}`）與 `Status` 語意（1=正常營運）。
+- YouBike `ServiceStatus` 語意（1 正常／2 暫停／0 停止）、
+  `AvailableRentBikesDetail` 電輔車欄位、`$spatialFilter` 在 Bike Station 的行為。
+- 手機真實定位、PWA 安裝與更新提示、深淺色在手機上的實際觀感。
+
+## 檔案
+
+| 檔案 | 說明 |
+| --- | --- |
+| `index.html` | 前端單檔（v2026.12.12-2） |
+| `manifest.json` / `sw.js` / `icon.svg` | PWA |
+| `worker/src/index.js` / `worker/wrangler.toml` | Cloudflare Worker proxy |
+| `test/worker.test.mjs` / `test/frontend.test.mjs` | 單元測試（`npm test`） |
