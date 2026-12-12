@@ -1,5 +1,5 @@
 /* 雙北捷運 YouBike service worker：只快取自家靜態殼，不快取 API 即時資料 */
-const CACHE = 'metro-bike-shell-v2026.12.12-2';
+const CACHE = 'metro-bike-shell-v2026.12.12-3';
 const SHELL = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (event) => {

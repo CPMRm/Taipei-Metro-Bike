@@ -1,4 +1,4 @@
-# 雙北捷運 YouBike（v2026.12.12-2）
+# 雙北捷運 YouBike（v2026.12.12-3）
 
 臺北／新北捷運「下一班」＋ YouBike 即時車數的單頁網站，資料來自交通部
 **TDX 運輸資料流通服務平臺**官方 API。與既有雙北公車網站（Taipei-eBus /
@@ -24,7 +24,7 @@
   數量（含電輔車數，若資料有提供）、沒車／滿站／車輛很少／暫停營運狀態色、收藏。
 - **跨運具**：捷運車站頁顯示出站附近 YouBike 即時車數；YouBike 站頁顯示最近
   捷運站。Leaflet 地圖標記。
-- **錯誤分流**：查無資料與「資料來源忙碌」嚴格分開；忙碌時自動重試一次、
+- **錯誤分流**：查無資料與「資料來源忙碌」嚴格分開；忙碌時退避重試、
   保留舊畫面，絕不把忙碌誤報成查無（公車站學到的教訓）。
 
 ## 為什麼「下一班」不能只靠 LiveBoard（重要限制）
@@ -97,7 +97,7 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
   畫面會明確標示「示範資料模式」，數字不是真的。
 - 接真實 Worker 本機測：`?api=https://<worker>/api`，並暫時把
   `http://localhost:8000` 加進 Worker 的 `ALLOWED_ORIGINS`，測完移除。
-- 單元測試：`npm test`（Worker mock TDX＋前端純邏輯，21 項）。
+- 單元測試：`npm test`（Worker mock TDX＋前端純邏輯，27 項）。
 
 ## 真實資料驗證（2026-12-12，經已部署 Worker 循序查詢）
 
@@ -138,7 +138,40 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
 
 | 檔案 | 說明 |
 | --- | --- |
-| `index.html` | 前端單檔（v2026.12.12-2） |
+| `index.html` | 前端單檔（v2026.12.12-3） |
 | `manifest.json` / `sw.js` / `icon.svg` | PWA |
 | `worker/src/index.js` / `worker/wrangler.toml` | Cloudflare Worker proxy |
 | `test/worker.test.mjs` / `test/frontend.test.mjs` | 單元測試（`npm test`） |
+
+## v2026.12.12-3：資料來源忙碌常態化修復（只改前端，Worker 未動）
+
+2026-12-12 21:29 正式站實測：首頁附近／通告／路線全忙碌、YouBike 搜尋失敗，
+單一 Availability 請求也 429。根因是 TDX 金鑰與公車站/App 共用、瞬間上限低，
+而舊版首頁冷啟動約 9 個請求（附近捷運 Station×2＋YouBike Station/Availability×4
+＋Alert＋Line×2）由四個區塊平行轟出，站頁約 11 個；Frequency、YouBike 站點
+搜尋每次重打，沒有前端快取。
+
+修法（`index.html`）：
+
+- **全域請求佇列**：同時最多 2 個、啟動間隔 350ms、相同 URL 去重合併；
+  429/5xx/網路錯誤指數退避重試最多 3 次（約 1s/2.5s/5s＋jitter，
+  尊重 `Retry-After`），重試期間 banner 顯示「正在自動重試」。
+- **快取**：靜態資料（捷運 Station/Line/StationOfLine、StationTimeTable、
+  FirstLast、Frequency、S2STravelTime、YouBike Station）localStorage 快取
+  12–24 小時（帶版本號、站點清單只存必要欄位），SWR 先渲染再背景更新；
+  即時資料（LiveBoard 30s、Availability 45s、Alert 60s）記憶體短快取，
+  失敗時有舊副本先用舊副本。
+- **首頁分級載入**：先框架＋熱門站＋收藏卡＋地圖初始化，再循序
+  附近 → 通告 → 路線 → 收藏即時資訊；各區塊部分成功先顯示，
+  失敗有重試按鈕並 10 秒後自動重試一次。
+- **YouBike 搜尋/附近**改走快取站點清單本機搜尋與距離計算，
+  只查命中站的 Availability（StationUID or 批次），不再每次打雙市 contains/spatial。
+- 附帶修復：首末班獨立區塊（失敗顯示重試、不消失）、搜尋結果卡片滿寬、
+  地圖初始化與 invalidateSize 時機、僅平日方向（如往昆陽）假日白天隱藏、
+  平日顯示「平日限定」標示。
+
+預期請求數：首頁冷啟動仍約 9 個唯一請求但循序節流送出；
+快取暖機後首頁約 3 個（Availability×≤2＋Alert），搜尋約 ≤2 個，
+捷運站頁約 3 個（LiveBoard＋附近 Availability×≤2）。
+部署後需驗證：正式站冷/暖啟動、搜尋板橋與 YouBike、站頁首末班、
+手機定位、429 窗口下重試與舊資料顯示。
