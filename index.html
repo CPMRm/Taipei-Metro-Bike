@@ -163,7 +163,7 @@ footer{margin-top:34px;color:var(--muted);font-size:12.5px;text-align:center;lin
 
 <footer>
   資料來源：交通部運輸資料流通服務平臺（TDX）· 實際班次與車數以現場為準<br>
-  <span id="versionTag">v2026.12.12-3</span>
+  <span id="versionTag">v2026.12.12-4</span>
 </footer>
 </div>
 
@@ -172,7 +172,7 @@ footer{margin-top:34px;color:var(--muted);font-size:12.5px;text-align:center;lin
 'use strict';
 /* 部署後把這一行改成你的 Worker 網址（見 README） */
 const API_BASE = 'https://metro-bike-api-tw.rmcpmstore.workers.dev/api';
-const VERSION = 'v2026.12.12-3';
+const VERSION = 'v2026.12.12-4';
 
 /* ===== PURE LOGIC START（可被 node 測試抽出，勿放 DOM 依賴） ===== */
 function normalizeName(s) {
@@ -488,6 +488,30 @@ function isWeekdayOnly(entries) {
   }
   return sawWeekday;
 }
+/* 忙碌 banner 狀態機：以每個請求的 token 計數，避免單一請求成功
+   誤清其他仍在重試的請求，也避免重試成功後橫幅永遠掛著。
+   任一請求重試中 -> retrying；全部結束但有最終失敗 -> failed；
+   全部結束且無失敗 -> hidden。成功不清除別人的最終失敗紀錄，
+   由畫面層在顯示更具體的部分失敗訊息或成功畫面時 reset。 */
+function createBusyBannerTracker() {
+  const retrying = new Map(); // token -> 目前重試次數
+  let failedCount = 0;
+  function snapshot() {
+    if (retrying.size) {
+      return { kind: 'retrying', attempt: Math.max(...retrying.values()),
+        retrying: retrying.size, failed: failedCount };
+    }
+    if (failedCount) return { kind: 'failed', retrying: 0, failed: failedCount };
+    return { kind: 'hidden', retrying: 0, failed: 0 };
+  }
+  return {
+    retrying(token, attempt) { retrying.set(token, attempt); return snapshot(); },
+    succeeded(token) { retrying.delete(token); return snapshot(); },
+    failed(token) { retrying.delete(token); failedCount++; return snapshot(); },
+    reset() { retrying.clear(); failedCount = 0; return snapshot(); },
+    snapshot,
+  };
+}
 /* ===== PURE LOGIC END ===== */
 
 /* ===== App ===== */
@@ -604,6 +628,8 @@ const API_CACHE_PREFIX = 'mb_api_cache_v' + API_CACHE_VERSION + ':';
 const memoryCache = new Map(); // path -> {savedAt, ttlMs, data}
 const backgroundRefreshAt = new Map();
 const requestGate = createRequestGate({ maxConcurrent: 2, minIntervalMs: 350 });
+const busyTracker = createBusyBannerTracker();
+let bannerOwnedByTracker = false;
 
 function trimForCache(path, data) {
   if (!Array.isArray(data)) return data;
@@ -672,8 +698,9 @@ async function fetchWithRetries(path, opts) {
       lastErr = e;
     }
     if (attempt < 3) {
-      if (!opts.background) {
-        showBanner('資料來源忙碌，正在自動重試（第 ' + (attempt + 1) + '/3 次）…', 'busy');
+      if (opts.bannerToken) {
+        busyTracker.retrying(opts.bannerToken, attempt + 1);
+        renderBusyBanner();
       }
       await sleepMs(retryDelayMs(attempt, retryAfter));
     }
@@ -704,30 +731,62 @@ async function apiGet(path, opts) {
       }
     }
   }
+  // 背景更新不碰 banner；前景請求用 token 向狀態機報到/退場
+  const bannerToken = opts.background ? null : {};
   return requestGate.enqueue(path, async () => {
     try {
-      const data = await fetchWithRetries(path, opts);
-      return writeCache(path, policy, data);
+      const data = await fetchWithRetries(path, { ...opts, bannerToken });
+      const result = writeCache(path, policy, data);
+      if (bannerToken) { busyTracker.succeeded(bannerToken); renderBusyBanner(); }
+      return result;
     } catch (e) {
-      // 有舊副本就先用舊副本（靜態不限齡、即時 10 分鐘內），不把忙碌變成空白
+      // 有舊副本就先用舊副本（靜態不限齡、即時 10 分鐘內），不把忙碌變成空白；
+      // 有舊資料可用視同成功，清除忙碌橫幅
       const fallback = staleEntry || memoryCache.get(path) ||
         (policy.kind === 'static' ? readStoredCache(path) : null);
       if (fallback && (policy.kind === 'static' ||
           Date.now() - fallback.savedAt < 10 * 60 * 1000)) {
+        if (bannerToken) { busyTracker.succeeded(bannerToken); renderBusyBanner(); }
         return fallback.data;
       }
+      // 真的最終失敗才留下忙碌訊息（文案為已失敗，不停在「正在重試」）
+      if (bannerToken) { busyTracker.failed(bannerToken); renderBusyBanner(); }
       throw e;
     }
   });
 }
-function showBanner(text, cls) {
+function showBanner(text, cls, fromTracker) {
   const b = $('banner');
   b.textContent = text;
   b.className = 'banner show ' + (cls || 'busy');
+  bannerOwnedByTracker = !!fromTracker;
+  // 畫面層更具體的訊息（部分失敗/定位/demo）取代通用忙碌紀錄；
+  // 但仍有請求重試中時不清除，免得誤清別人的狀態
+  if (!fromTracker && busyTracker.snapshot().kind !== 'retrying') busyTracker.reset();
 }
-function hideBanner() { $('banner').className = 'banner'; }
+function hideBanner() {
+  // 還有請求在重試時不真的隱藏，改顯示重試狀態
+  if (busyTracker.snapshot().kind === 'retrying') { renderBusyBanner(); return; }
+  busyTracker.reset();
+  bannerOwnedByTracker = false;
+  $('banner').className = 'banner';
+}
+function renderBusyBanner() {
+  const s = busyTracker.snapshot();
+  if (s.kind === 'retrying') {
+    showBanner('資料來源忙碌，正在自動重試（第 ' + s.attempt + '/3 次）…', 'busy', true);
+  } else if (s.kind === 'failed') {
+    showBanner('資料來源忙碌，自動重試後仍載入失敗，請稍後再試。' +
+      '已保留目前畫面，沒有把忙碌誤報成查無資料。', 'busy', true);
+  } else if (bannerOwnedByTracker) {
+    // 全部請求結束且無失敗：清除自己掛的橫幅（demo 模式還原 demo 提示）
+    bannerOwnedByTracker = false;
+    hideBannerIfNotDemo();
+  }
+}
 function busyBanner() {
-  showBanner('資料來源忙碌，請稍後再試。已保留目前畫面，沒有把忙碌誤報成查無資料。', 'busy');
+  showBanner('資料來源忙碌，自動重試後仍載入失敗，請稍後再試。' +
+    '已保留目前畫面，沒有把忙碌誤報成查無資料。', 'busy');
 }
 
 /* ===== 收藏（localStorage） ===== */

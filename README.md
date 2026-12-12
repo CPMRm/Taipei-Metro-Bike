@@ -1,4 +1,4 @@
-# 雙北捷運 YouBike（v2026.12.12-3）
+# 雙北捷運 YouBike（v2026.12.12-4）
 
 臺北／新北捷運「下一班」＋ YouBike 即時車數的單頁網站，資料來自交通部
 **TDX 運輸資料流通服務平臺**官方 API。與既有雙北公車網站（Taipei-eBus /
@@ -138,7 +138,7 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
 
 | 檔案 | 說明 |
 | --- | --- |
-| `index.html` | 前端單檔（v2026.12.12-3） |
+| `index.html` | 前端單檔（v2026.12.12-4） |
 | `manifest.json` / `sw.js` / `icon.svg` | PWA |
 | `worker/src/index.js` / `worker/wrangler.toml` | Cloudflare Worker proxy |
 | `test/worker.test.mjs` / `test/frontend.test.mjs` | 單元測試（`npm test`） |
@@ -175,3 +175,12 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
 捷運站頁約 3 個（LiveBoard＋附近 Availability×≤2）。
 部署後需驗證：正式站冷/暖啟動、搜尋板橋與 YouBike、站頁首末班、
 手機定位、429 窗口下重試與舊資料顯示。
+
+## v2026.12.12-4：忙碌 banner 生命週期修復
+
+正式站 v3 實測資料全正常，但站頁「正在自動重試」橫幅在資料齊全後不消失：
+重試時只掛橫幅、成功後沒人清除（附近 YouBike 在下一班之後載入，
+其重試橫幅成功後一直掛著）。改為每請求 token 計數的狀態機
+（`createBusyBannerTracker`）：任一請求重試中顯示重試、全部結束且無失敗
+自動清除、只有最終失敗才留下「自動重試後仍載入失敗」訊息；
+有舊資料可用視同成功清除；背景更新不碰橫幅；並發成功不誤清他人狀態。
