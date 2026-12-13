@@ -86,6 +86,16 @@ footer{margin-top:34px;color:var(--muted);font-size:12.5px;text-align:center;lin
 .train-chip{display:inline-flex;align-items:center;gap:6px;margin-top:6px;background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:4px 11px;font-size:12.5px;max-width:100%}
 .train-bar{height:5px;background:var(--line);border-radius:3px;margin-top:7px;overflow:hidden}
 .train-bar i{display:block;height:100%;background:var(--accent2);border-radius:3px}
+.strip-line-wrap{position:relative;flex:1 1 auto;min-height:42px;display:flex;justify-content:center;width:22px}
+.strip-line-wrap .strip-line{flex:none;height:100%}
+.train-marker{position:absolute;left:50%;top:0;transform:translate(-50%,0);transition:transform 1s linear;will-change:transform;background:var(--card);border:2px solid var(--accent);border-radius:999px;padding:1px 5px;font-size:11px;line-height:1.5;white-space:nowrap;z-index:2;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+@media(prefers-reduced-motion:reduce){.train-marker{transition:none}}
+.crowd{margin-top:12px}
+.crowd-cars{display:flex;gap:4px;align-items:stretch}
+.crowd-car{flex:1 1 0;min-width:0;border-radius:8px;padding:6px 2px;text-align:center;color:#fff;font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.crowd-car .people{display:block;font-size:12px;letter-spacing:1px}
+.crowd-legend{display:flex;gap:10px;flex-wrap:wrap;margin-top:7px;font-size:11.5px;color:var(--muted)}
+.crowd-legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
 .note{font-size:12.5px;color:var(--muted);line-height:1.6;margin-top:8px}
 #resultList{grid-template-columns:1fr}
 .retrybtn{margin-top:10px;border:1px solid var(--accent);background:var(--card);color:var(--accent);border-radius:999px;padding:7px 16px;font-size:14px;font-weight:700;cursor:pointer}
@@ -163,7 +173,7 @@ footer{margin-top:34px;color:var(--muted);font-size:12.5px;text-align:center;lin
 
 <footer>
   資料來源：交通部運輸資料流通服務平臺（TDX）· 實際班次與車數以現場為準<br>
-  <span id="versionTag">v2026.12.12-4</span>
+  <span id="versionTag">v2026.12.12-5</span>
 </footer>
 </div>
 
@@ -172,7 +182,7 @@ footer{margin-top:34px;color:var(--muted);font-size:12.5px;text-align:center;lin
 'use strict';
 /* 部署後把這一行改成你的 Worker 網址（見 README） */
 const API_BASE = 'https://metro-bike-api-tw.rmcpmstore.workers.dev/api';
-const VERSION = 'v2026.12.12-4';
+const VERSION = 'v2026.12.12-5';
 
 /* ===== PURE LOGIC START（可被 node 測試抽出，勿放 DOM 依賴） ===== */
 function normalizeName(s) {
@@ -512,6 +522,96 @@ function createBusyBannerTracker() {
     snapshot,
   };
 }
+/* 全域忙碌橫幅只給「主資料失敗」：下一班/搜尋結果/詳情主體掛了才掛大橫幅；
+   輔助資料（Frequency/首末班/附近 YouBike/通告/收藏即時資訊）失敗只在
+   該區塊顯示失敗+重試，不要主資料明明正常卻整頁掛忙碌嚇人（2026-12-13 截圖）。 */
+function busyBannerDecision(mainFailed, auxFailed) {
+  if (mainFailed) return 'global';
+  if (auxFailed) return 'section';
+  return 'none';
+}
+/* YouBike 全量站點清單壓縮存 localStorage：原 trim 後仍含中英站名/地址物件，
+   雙市各數百 KB，擠爆約 5MB 配額後每次重打全量。壓成陣列列
+   [uid,id,站名,地址,柱位,lat,lon]（地址去掉縣市前綴已在站名城市脈絡內，
+   英文名搜尋價值低一併捨棄），約縮到 1/3。 */
+function compactBikeStations(data) {
+  if (!Array.isArray(data)) return data;
+  return data.map((st) => [
+    st.StationUID || '', st.StationID || '',
+    (st.StationName?.Zh_tw || st.StationName || ''),
+    (st.StationAddress?.Zh_tw || st.StationAddress || ''),
+    Number(st.BikesCapacity) || 0,
+    Number(st.StationPosition?.PositionLat), Number(st.StationPosition?.PositionLon),
+  ]);
+}
+function expandBikeStations(rows) {
+  if (!Array.isArray(rows)) return rows;
+  return rows.map((r) => Array.isArray(r) ? {
+    StationUID: r[0], StationID: r[1],
+    StationName: { Zh_tw: r[2] }, StationAddress: { Zh_tw: r[3] },
+    BikesCapacity: r[4],
+    StationPosition: { PositionLat: r[5], PositionLon: r[6] },
+  } : r);
+}
+/* 附近 YouBike 先查所在城市、邊界才補另一市，避免首頁同時載雙市全量。
+   臺北市約略範圍（含北投/士林/內湖/南港/文山）外先查新北市。 */
+function bikeCityOrder(lat, lon) {
+  const inTaipei = lat >= 24.95 && lat <= 25.22 && lon >= 121.475 && lon <= 121.68; // 板橋/新莊在西界外
+  return inTaipei ? ['Taipei', 'NewTaipei'] : ['NewTaipei', 'Taipei'];
+}
+function shouldLoadSecondBikeCity(candidateCount, nearestM, radiusM) {
+  // 本市在半徑內已有 >=4 站且最近站夠近，跨市站不會擠進顯示清單，不必載
+  return !(candidateCount >= 4 && Number.isFinite(nearestM) && nearestM <= radiusM / 2);
+}
+
+/* ===== 行駛動畫 / 擁擠度（純邏輯） =====
+   動畫只在本機用時刻表+S2S 推估位置插值，不新增 API 請求；
+   標記上限避免尖峰列車多時 DOM 過重。 */
+const MAX_TRAIN_MARKERS = 24;
+function capTrains(trains, max) {
+  return (trains || []).slice(0, Math.max(0, max ?? MAX_TRAIN_MARKERS));
+}
+/* progress 0..1 -> 該站間軌道內的垂直位移 px（停靠中 progress=0 貼站點） */
+function markerOffsetY(progress, segmentPx) {
+  const p = Math.min(1, Math.max(0, Number(progress) || 0));
+  const h = Math.max(0, Number(segmentPx) || 0);
+  return Math.round(p * h);
+}
+function shouldAnimateStrip(opts) {
+  const o = opts || {};
+  return !o.hidden && !o.reducedMotion && (o.trainCount || 0) > 0;
+}
+/* 車廂擁擠度 4 等級（北捷 API 授權後接真實資料；目前無資料不顯示、不假造） */
+const CROWDING_LEVELS = [
+  { level: 1, label: '舒適', color: '#2f9e44', people: '●' },
+  { level: 2, label: '普通', color: '#e6b800', people: '●●' },
+  { level: 3, label: '擁擠', color: '#f08c00', people: '●●●' },
+  { level: 4, label: '非常擁擠', color: '#e03131', people: '●●●●' },
+];
+function crowdingMeta(level) {
+  const n = Math.min(4, Math.max(1, Math.round(Number(level) || 1)));
+  return CROWDING_LEVELS[n - 1];
+}
+/* cars: [1..4,...]（高運量 6 節/文湖線 4 節）；null/空 -> ''（無資料不顯示）
+   opts: {demo:boolean, destName:string} demo 必須明標示範 */
+function renderCrowding(cars, opts) {
+  if (!Array.isArray(cars) || !cars.length) return '';
+  const o = opts || {};
+  const cells = cars.map((lv, i) => {
+    const m = crowdingMeta(lv);
+    return '<div class="crowd-car" style="background:' + m.color + '" role="img" aria-label="第 ' +
+      (i + 1) + ' 節車廂 ' + m.label + '"><span class="people" aria-hidden="true">' + m.people +
+      '</span>' + (i + 1) + '車<br>' + m.label + '</div>';
+  }).join('');
+  const legend = CROWDING_LEVELS.map((m) =>
+    '<span><i style="background:' + m.color + '"></i>' + m.label + '</span>').join('');
+  return '<div class="crowd"><div class="note" style="margin:0 0 7px">🚇 車廂擁擠度' +
+    (o.destName ? '（往' + String(o.destName).replace(/[<>&"]/g, '') + '）' : '') +
+    (o.demo ? ' · <b>示範資料</b>（待臺北捷運 API 授權後顯示真實擁擠度）' : ' · 資料來源：臺北捷運公司') +
+    '，車頭方向 →</div><div class="crowd-cars">' + cells + '</div>' +
+    '<div class="crowd-legend">' + legend + '</div></div>';
+}
+
 /* ===== PURE LOGIC END ===== */
 
 /* ===== App ===== */
@@ -533,7 +633,7 @@ const state = {
   alerts: null,
   detail: null, // {kind:'metro'|'bike'|'line', ...}
   nearbySeq: 0, sectionTimers: {},
-  map: null, markers: [],
+  map: null, markers: [], stripTimer: null,
 };
 
 class BusyError extends Error {}
@@ -623,7 +723,7 @@ function demoData(path) {
 /* ===== API 層：全域佇列 + 去重 + 退避重試 + 快取 =====
    靜態資料 localStorage 快取（SWR：先渲染舊資料、背景更新）；
    即時資料記憶體短快取。忙碌與查無嚴格分開（公車站教訓）。 */
-const API_CACHE_VERSION = 3;
+const API_CACHE_VERSION = 4;
 const API_CACHE_PREFIX = 'mb_api_cache_v' + API_CACHE_VERSION + ':';
 const memoryCache = new Map(); // path -> {savedAt, ttlMs, data}
 const backgroundRefreshAt = new Map();
@@ -633,10 +733,8 @@ let bannerOwnedByTracker = false;
 
 function trimForCache(path, data) {
   if (!Array.isArray(data)) return data;
-  if (path.includes('/bike/Station/')) {
-    return data.map((s) => ({ StationUID: s.StationUID, StationID: s.StationID,
-      StationName: s.StationName, StationAddress: s.StationAddress,
-      BikesCapacity: s.BikesCapacity, StationPosition: s.StationPosition }));
+  if (path.includes('/bike/Station/') && !path.includes('$filter=')) {
+    return compactBikeStations(data); // 全量清單壓縮存，讀回時 expand
   }
   if (path.includes('/metro/Station/')) {
     return data.map((s) => ({ StationUID: s.StationUID, StationID: s.StationID,
@@ -651,6 +749,9 @@ function readStoredCache(path) {
     if (!raw) return null;
     const entry = JSON.parse(raw);
     if (entry?.v !== API_CACHE_VERSION || !Number.isFinite(entry.savedAt) || !('data' in entry)) return null;
+    if (path.includes('/bike/Station/') && !path.includes('$filter=')) {
+      entry.data = expandBikeStations(entry.data);
+    }
     return entry;
   } catch { return null; }
 }
@@ -666,22 +767,24 @@ function pruneStoredCache() {
       }
     }
     keys.sort((a, b) => a.savedAt - b.savedAt);
-    for (const { k } of keys.slice(0, Math.max(10, keys.length - 40))) localStorage.removeItem(k);
+    for (const { k } of keys.slice(0, Math.max(0, keys.length - 40))) localStorage.removeItem(k);
   } catch {}
 }
 function writeCache(path, policy, data) {
   const trimmed = trimForCache(path, data);
-  const entry = { v: API_CACHE_VERSION, savedAt: Date.now(), ttlMs: policy.ttlMs, data: trimmed };
-  memoryCache.set(path, entry);
+  const savedAt = Date.now();
+  // 記憶體存原始資料（呼叫端直接用）；localStorage 存 trimmed/壓縮版
+  memoryCache.set(path, { v: API_CACHE_VERSION, savedAt, ttlMs: policy.ttlMs, data });
   if (policy.kind === 'static') {
+    const stored = { v: API_CACHE_VERSION, savedAt, ttlMs: policy.ttlMs, data: trimmed };
     try {
-      localStorage.setItem(API_CACHE_PREFIX + path, JSON.stringify(entry));
+      localStorage.setItem(API_CACHE_PREFIX + path, JSON.stringify(stored));
     } catch {
       pruneStoredCache();
-      try { localStorage.setItem(API_CACHE_PREFIX + path, JSON.stringify(entry)); } catch {}
+      try { localStorage.setItem(API_CACHE_PREFIX + path, JSON.stringify(stored)); } catch {}
     }
   }
-  return trimmed;
+  return data;
 }
 async function fetchWithRetries(path, opts) {
   let lastErr = null;
@@ -731,8 +834,8 @@ async function apiGet(path, opts) {
       }
     }
   }
-  // 背景更新不碰 banner；前景請求用 token 向狀態機報到/退場
-  const bannerToken = opts.background ? null : {};
+  // 背景/輔助更新不碰 banner；主資料前景請求用 token 向狀態機報到/退場
+  const bannerToken = (opts.background || opts.auxiliary) ? null : {}; // 輔助請求不掛全域橫幅
   return requestGate.enqueue(path, async () => {
     try {
       const data = await fetchWithRetries(path, { ...opts, bannerToken });
@@ -807,19 +910,19 @@ function toggleFav(f) {
 }
 
 /* ===== 資料載入（靜態資料前端也快取一份） ===== */
-async function loadMetroStations(system) {
+async function loadMetroStations(system, opts) {
   if (!state.metroStations[system]) {
-    state.metroStations[system] = await apiGet('/metro/Station/' + system);
+    state.metroStations[system] = await apiGet('/metro/Station/' + system, opts);
   }
   return state.metroStations[system];
 }
-async function loadLines(system) {
-  if (!state.lines[system]) state.lines[system] = await apiGet('/metro/Line/' + system);
+async function loadLines(system, opts) {
+  if (!state.lines[system]) state.lines[system] = await apiGet('/metro/Line/' + system, opts);
   return state.lines[system];
 }
-async function loadStationOfLine(system) {
+async function loadStationOfLine(system, opts) {
   if (!state.stationOfLine[system]) {
-    state.stationOfLine[system] = await apiGet('/metro/StationOfLine/' + system);
+    state.stationOfLine[system] = await apiGet('/metro/StationOfLine/' + system, opts);
   }
   return state.stationOfLine[system];
 }
@@ -829,48 +932,56 @@ function stationPos(s) {
   return Number.isFinite(lat) && Number.isFinite(lon) ? { lat, lon } : null;
 }
 async function linesOfStation(system, stationId) {
-  const [sol, lines] = await Promise.all([loadStationOfLine(system), loadLines(system)]);
+  const [sol, lines] = await Promise.all([loadStationOfLine(system, { auxiliary: true }), loadLines(system, { auxiliary: true })]);
   const lineMap = new Map((lines || []).map((l) => [l.LineID, l]));
   return (sol || [])
     .filter((entry) => (entry.Stations || []).some((s) => s.StationID === stationId))
     .map((entry) => ({ ...entry, LineName: entry.LineName || lineMap.get(entry.LineID)?.LineName,
                        LineColor: lineMap.get(entry.LineID)?.LineColor }));
 }
-async function loadBikeStations(city) {
-  // 全量站點清單走靜態快取（24h），搜尋/附近都在本機算，不再每次打 contains/spatial
-  return apiGet('/bike/Station/City/' + city);
+async function loadBikeStations(city, opts) {
+  // 全量站點清單走靜態快取（24h、壓縮存 localStorage），搜尋/附近本機算
+  return apiGet('/bike/Station/City/' + city, opts);
 }
-async function bikeAvailability(city, uids, force) {
+async function bikeAvailability(city, uids, force, opts) {
   const unique = [...new Set((uids || []).filter(Boolean))].slice(0, 24);
   if (!unique.length) return new Map();
   const filter = unique.map((u) => "StationUID eq '" + u + "'").join(' or ');
   const data = await apiGet('/bike/Availability/City/' + city +
-    '?$filter=' + encodeURIComponent(filter), { force: !!force });
+    '?$filter=' + encodeURIComponent(filter), { force: !!force, ...(opts || {}) });
   return new Map((data || []).map((a) => [a.StationUID, a]));
 }
 async function nearbyBikes(lat, lon, radiusM, forceAvail) {
+  // 先查所在城市全量清單；本市站夠多夠近就不載另一市（首頁少打一包全量）。
+  // 邊界地帶（本市站少/太遠）才補另一市，跨市站仍找得到。
   const results = [];
-  for (const city of Object.keys(CITIES)) {
-    const stations = await loadBikeStations(city);
+  const cities = bikeCityOrder(lat, lon);
+  for (let i = 0; i < cities.length; i++) {
+    const city = cities[i];
+    const stations = await loadBikeStations(city, { auxiliary: true });
     const candidates = [];
-    for (const s of stations || []) {
-      const p = stationPos(s);
-      if (!p) continue;
-      const distanceM = haversineM(lat, lon, p.lat, p.lon);
-      if (distanceM <= radiusM) candidates.push({ city, station: s, distanceM });
+    for (const st of stations || []) {
+      const pos = stationPos(st);
+      if (!pos) continue;
+      const distanceM = haversineM(lat, lon, pos.lat, pos.lon);
+      if (distanceM <= radiusM) candidates.push({ city, station: st, distanceM });
     }
     candidates.sort((a, b) => a.distanceM - b.distanceM);
     const top = candidates.slice(0, 8);
-    if (!top.length) continue;
-    const avail = await bikeAvailability(city, top.map((c) => c.station.StationUID), forceAvail);
-    for (const c of top) results.push({ ...c, avail: avail.get(c.station.StationUID) || null });
+    if (top.length) {
+      const avail = await bikeAvailability(city, top.map((c) => c.station.StationUID),
+        forceAvail, { auxiliary: true });
+      for (const c of top) results.push({ ...c, avail: avail.get(c.station.StationUID) || null });
+    }
+    if (i === 0 && !shouldLoadSecondBikeCity(candidates.length,
+        candidates[0]?.distanceM, radiusM)) break;
   }
   return results.sort((a, b) => a.distanceM - b.distanceM);
 }
 async function nearbyMetro(lat, lon, limit) {
   const all = [];
   for (const system of Object.keys(SYSTEMS)) {
-    const stations = await loadMetroStations(system);
+    const stations = await loadMetroStations(system, { auxiliary: true });
     for (const s of stations || []) {
       const p = stationPos(s);
       if (p) all.push({ system, station: s, distanceM: haversineM(lat, lon, p.lat, p.lon) });
@@ -944,7 +1055,7 @@ async function enrichFavs() {
     if (!el) continue;
     try {
       if (f.kind === 'bike') {
-        const avail = (await bikeAvailability(f.city, [f.id])).get(f.id);
+        const avail = (await bikeAvailability(f.city, [f.id], false, { auxiliary: true })).get(f.id);
         const st = bikeStatus(avail);
         el.innerHTML = avail
           ? '可借 <b>' + Number(avail.AvailableRentBikes) + '</b> · 可還 <b>' +
@@ -963,14 +1074,14 @@ async function metroNextSummary(system, stationId) {
   if (system === 'TRTC') {
     try {
       const board = await apiGet('/metro/LiveBoard/TRTC?$filter=' +
-        encodeURIComponent("StationID eq '" + stationId + "'"));
+        encodeURIComponent("StationID eq '" + stationId + "'"), { auxiliary: true });
       // 真實 LiveBoard 進站中列車 ServiceStatus=0，不要用它過濾；只看 EstimateTime
       const arriving = (board || []).find((b) => Number(b.EstimateTime) === 0);
       if (arriving) return '🚇 列車進站中 · ' + (arriving.TripHeadSign || '往' + zhName(arriving.DestinationStationName));
     } catch { /* LiveBoard 失敗不擋時刻表 */ }
   }
   const tt = await apiGet('/metro/StationTimeTable/' + system + '?$filter=' +
-    encodeURIComponent("StationID eq '" + stationId + "'"));
+    encodeURIComponent("StationID eq '" + stationId + "'"), { auxiliary: true });
   const groups = groupTimetableByDirection(tt).filter((g) => directionVisibleToday(g.entries, new Date()));
   // 同方向可能有全程車+區間車多個終點（如往頂埔/往亞東醫院）：每方向取最早一班，
   // 不要只取前兩組，否則會漏掉反方向
@@ -1046,7 +1157,7 @@ async function renderNearby(attempt) {
     ...bikes.slice(0, 6).map((b) => ({ ...stationPos(b.station), label: '🚲', color: '#e8590c',
       title: zhName(b.station.StationName) })),
   ], pos);
-  if (errors) busyBanner(); else hideBannerIfNotDemo();
+  // 附近是首頁區塊：失敗只在區塊內顯示，不掛全域橫幅
 }
 function hideBannerIfNotDemo() {
   if (DEMO) showBanner('示範資料模式（?demo=1）：畫面數字不是真實即時資料。部署 Worker 後移除參數即接 TDX。', 'demo');
@@ -1058,7 +1169,7 @@ async function renderAlerts(attempt) {
   const box = $('alertList');
   if (!box.children.length) box.innerHTML = '<div class="empty">通告載入中…</div>';
   try {
-    const data = await apiGet('/metro/Alert/TRTC');
+    const data = await apiGet('/metro/Alert/TRTC', { auxiliary: true });
     const all = Array.isArray(data) ? data : (data?.Alerts || []);
     // 真實資料：正常營運也會回一筆 {Title:'正常營運', Status:1}，那不是通告，要濾掉
     const alerts = all.filter((a) =>
@@ -1086,7 +1197,7 @@ async function renderLines(attempt) {
   let errors = 0;
   for (const system of Object.keys(SYSTEMS)) {
     try {
-      const lines = await loadLines(system);
+      const lines = await loadLines(system, { auxiliary: true });
       for (const l of lines || []) {
         html.push('<button type="button" class="linechip" style="background:' +
           lineColor(l.LineID, l.LineColor) + '" data-open-line="' + esc(system) + ':' + esc(l.LineID) + '">' +
@@ -1124,7 +1235,7 @@ async function doSearch(keyword) {
   if (state.mode === 'all' || state.mode === 'metro') {
     for (const system of Object.keys(SYSTEMS)) {
       try {
-        const stations = await loadMetroStations(system);
+        const stations = await loadMetroStations(system, { auxiliary: true });
         const hits = (stations || []).filter((s) =>
           normalizeName(zhName(s.StationName)).includes(q) ||
           normalizeName(s.StationName?.En).includes(q));
@@ -1142,7 +1253,7 @@ async function doSearch(keyword) {
     for (const city of Object.keys(CITIES)) {
       try {
         // 站點清單走靜態快取、本機搜尋（臺/台已正規化），只查命中站的即時車數
-        const stations = await loadBikeStations(city);
+        const stations = await loadBikeStations(city, { auxiliary: true });
         const hits = (stations || []).filter((st) =>
           normalizeName(bikeName(st)).includes(q) ||
           normalizeName(zhName(st.StationAddress)).includes(q) ||
@@ -1152,7 +1263,7 @@ async function doSearch(keyword) {
             return rank(a) - rank(b);
           }).slice(0, 12);
         if (hits.length) {
-          const avail = await bikeAvailability(city, hits.map((st) => st.StationUID));
+          const avail = await bikeAvailability(city, hits.map((st) => st.StationUID), false, { auxiliary: true });
           for (const st of hits) {
             html.push(bikeCardHtml(city, st, avail.get(st.StationUID) || null));
             hadAny = true;
@@ -1162,9 +1273,12 @@ async function doSearch(keyword) {
     }
   }
   if (hadAny) {
+    // 有結果＝主資料成功：部分失敗只在結果區註記，不掛全域橫幅
+    if (busyBannerDecision(false, hadError) === 'section') {
+      html.push('<div class="empty">部分資料來源忙碌，結果可能不完整；已顯示查到的部分，稍後再搜尋一次可補齊。</div>');
+    }
     box.innerHTML = html.join('');
-    if (hadError) showBanner('部分資料來源忙碌，結果可能不完整；已顯示查到的部分。', 'busy');
-    else hideBannerIfNotDemo();
+    hideBannerIfNotDemo();
   } else if (hadError) {
     box.innerHTML = '<div class="empty">資料來源忙碌，無法確認是否有「' + esc(keyword) +
       '」。這不是查無資料，請稍後再搜尋一次。</div>';
@@ -1177,7 +1291,11 @@ async function doSearch(keyword) {
 }
 
 /* ===== 詳情頁 ===== */
+function stopStripAnimation() {
+  if (state.stripTimer) { clearInterval(state.stripTimer); state.stripTimer = null; }
+}
 function showView(view) {
+  stopStripAnimation();
   $('homeView').classList.toggle('hidden', view !== 'home');
   $('resultSection').classList.toggle('hidden', view !== 'result');
   $('detailSection').classList.toggle('hidden', view !== 'detail');
@@ -1185,7 +1303,7 @@ function showView(view) {
   invalidateMapSoon();
 }
 async function openMetro(system, stationId, force) {
-  const stations = await loadMetroStations(system).catch(() => []);
+  const stations = await loadMetroStations(system, { auxiliary: true }).catch(() => []);
   const station = (stations || []).find((s) => s.StationID === stationId) ||
     { StationID: stationId, StationName: { Zh_tw: stationId } };
   state.detail = { kind: 'metro', system, id: stationId };
@@ -1200,7 +1318,10 @@ async function openMetro(system, stationId, force) {
     (station.StationAddress ? ' · ' + esc(zhName(station.StationAddress)) : '') + '</div>' +
     '<div id="detailLines" style="margin-top:10px"></div></div>' +
     '<section><div class="sec-head"><h2>下一班</h2><span class="sub">來源會逐項標示</span></div>' +
-    '<div class="dirgrid" id="nextTrains"><div class="empty">載入中…</div></div></section>' +
+    '<div class="dirgrid" id="nextTrains"><div class="empty">載入中…</div></div>' +
+    (DEMO && system === 'TRTC'
+      ? renderCrowding(stationId.startsWith('BR') ? [1, 2, 3, 2] : [1, 2, 3, 4, 2, 1], { demo: true })
+      : renderCrowding(null)) + '</section>' +
     '<section><div class="sec-head"><h2>首末班</h2><span class="sub">各方向首班與末班</span></div>' +
     '<div class="dirgrid" id="firstLastBox"><div class="empty">載入中…</div></div></section>' +
     '<section><div class="sec-head"><h2>🚲 出站附近 YouBike</h2><span class="sub">即時可借車數</span></div>' +
@@ -1223,28 +1344,36 @@ async function renderNextTrains(system, stationId, force) {
   const box = $('nextTrains');
   const now = new Date();
   let liveBoard = [], tt = [], firstLast = [], freq = [], hadError = false, firstLastError = null;
+  // 主資料只有時刻表（下一班本體）；首末班/LiveBoard 是輔助，失敗只影響各自區塊。
+  // Frequency 全系統靜態資料只在無時刻表方向（如文湖線）才需要，
+  // 有時刻表的站不要每次站頁都打（前端另有 12h 快取、Worker 24h KV 快取）。
   const jobs = [
     apiGet('/metro/StationTimeTable/' + system + '?$filter=' +
       encodeURIComponent("StationID eq '" + stationId + "'")).then((d) => { tt = d || []; }),
     apiGet('/metro/FirstLastTimetable/' + system + '?$filter=' +
-      encodeURIComponent("StationID eq '" + stationId + "'"))
+      encodeURIComponent("StationID eq '" + stationId + "'"), { auxiliary: true })
       .then((d) => { firstLast = d || []; })
-      .catch((e) => { firstLastError = e; throw e; }),
-    apiGet('/metro/Frequency/' + system).then((d) => { freq = d || []; }),
+      .catch((e) => { firstLastError = e; }),
   ];
   if (system === 'TRTC') {
     jobs.push(apiGet('/metro/LiveBoard/TRTC?$filter=' +
-      encodeURIComponent("StationID eq '" + stationId + "'"), { force: !!force })
+      encodeURIComponent("StationID eq '" + stationId + "'"),
+      { force: !!force, auxiliary: true })
       .then((d) => { liveBoard = d || []; }).catch(() => {}));
   }
   const settled = await Promise.allSettled(jobs);
-  if (settled.some((s) => s.status === 'rejected')) hadError = true;
+  const mainFailed = settled[0].status === 'rejected';
+  if (mainFailed) hadError = true;
   renderFirstLastBox(firstLast, firstLastError);
 
   // 只顯示今日（或深夜前一營運日）有班次的方向：如往昆陽區間車只有平日，
   // 假日顯示「末班可能已過」會誤導，直接不列
   const groups = groupTimetableByDirection(tt)
     .filter((g) => directionVisibleToday(g.entries, now));
+  if (!groups.length && !mainFailed) {
+    // 無時刻表方向才打 Frequency（輔助請求，失敗只影響班距卡）
+    freq = await apiGet('/metro/Frequency/' + system, { auxiliary: true }).catch(() => []);
+  }
   const cards = [];
   const seenDest = new Set();
   for (const g of groups) {
@@ -1290,9 +1419,10 @@ async function renderNextTrains(system, stationId, force) {
     }
   }
   if (cards.length) {
+    // 下一班有出來＝主資料成功；輔助失敗（首末班/LiveBoard）不掛全域橫幅，
+    // 各自區塊已顯示失敗+重試。這正是 2026-12-13 截圖的誤報情境。
     box.innerHTML = cards.join('');
-    if (hadError) showBanner('部分資料來源忙碌，下一班資訊可能不完整。', 'busy');
-    else hideBannerIfNotDemo();
+    hideBannerIfNotDemo();
   } else if (hadError) {
     box.innerHTML = '<div class="empty">資料來源忙碌，暫時查不到下一班（不是查無班次）。請按上方「重新整理」再試。</div>';
     busyBanner();
@@ -1330,7 +1460,8 @@ async function reloadFirstLast() {
   if (box) box.innerHTML = '<div class="empty">首末班重新載入中…</div>';
   try {
     const data = await apiGet('/metro/FirstLastTimetable/' + d.system + '?$filter=' +
-      encodeURIComponent("StationID eq '" + d.id + "'"), { force: true, swr: false });
+      encodeURIComponent("StationID eq '" + d.id + "'"),
+      { force: true, swr: false, auxiliary: true });
     renderFirstLastBox(data || [], null);
   } catch (e) {
     renderFirstLastBox([], e);
@@ -1405,7 +1536,7 @@ async function openLine(system, lineId, direction) {
   showView('detail');
   $('detailBody').innerHTML = '<div class="empty">載入路線中…</div>';
   try {
-    const [sol, lines] = await Promise.all([loadStationOfLine(system), loadLines(system)]);
+    const [sol, lines] = await Promise.all([loadStationOfLine(system), loadLines(system)]); // 路線頁主資料
     const entry = (sol || []).find((e) => e.LineID === lineId);
     const line = (lines || []).find((l) => l.LineID === lineId);
     if (!entry?.Stations?.length) {
@@ -1442,18 +1573,21 @@ async function openLine(system, lineId, direction) {
 }
 
 async function renderStrip(system, lineId, stations, color) {
+  stopStripAnimation();
   const box = $('stripBox');
   const now = new Date();
   const nowMin = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
   let trains = [], arrivingIds = new Set(), hasTimetable = false, freqNote = '';
+  let animDepartures = [], animSegments = [];
   try {
     const originId = stations[0].StationID;
     const [tt, s2s, freq] = await Promise.all([
       apiGet('/metro/StationTimeTable/' + system + '?$filter=' +
-        encodeURIComponent("StationID eq '" + originId + "' and LineID eq '" + lineId + "'")),
+        encodeURIComponent("StationID eq '" + originId + "' and LineID eq '" + lineId + "'"),
+        { auxiliary: true }),
       apiGet('/metro/S2STravelTime/' + system + '?$filter=' +
-        encodeURIComponent("LineID eq '" + lineId + "'")).catch(() => []),
-      apiGet('/metro/Frequency/' + system).catch(() => []),
+        encodeURIComponent("LineID eq '" + lineId + "'"), { auxiliary: true }).catch(() => []),
+      apiGet('/metro/Frequency/' + system, { auxiliary: true }).catch(() => []),
     ]);
     const destName = stations[stations.length - 1].name;
     const dirEntries = (tt || []).filter((e) =>
@@ -1461,8 +1595,9 @@ async function renderStrip(system, lineId, stations, color) {
       (e.DestinationStaionID || e.DestinationStationID) === stations[stations.length - 1].StationID);
     hasTimetable = dirEntries.length > 0;
     if (hasTimetable) {
-      const departures = departuresAround(dirEntries, now, 150);
-      trains = estimateTrainPositions(stations, departures, normalizeS2S(s2s), nowMin);
+      animDepartures = departuresAround(dirEntries, now, 150);
+      animSegments = normalizeS2S(s2s);
+      trains = capTrains(estimateTrainPositions(stations, animDepartures, animSegments, nowMin));
     } else {
       const hw = currentHeadway((freq || []).filter((f) => f.LineID === lineId), now);
       freqNote = hw
@@ -1471,7 +1606,7 @@ async function renderStrip(system, lineId, stations, color) {
     }
     if (system === 'TRTC') {
       const board = await apiGet('/metro/LiveBoard/TRTC?$filter=' +
-        encodeURIComponent("LineID eq '" + lineId + "'")).catch(() => []);
+        encodeURIComponent("LineID eq '" + lineId + "'"), { auxiliary: true }).catch(() => []);
       for (const b of board || []) {
         if (Number(b.EstimateTime) === 0) arrivingIds.add(b.StationID);
       }
@@ -1499,9 +1634,15 @@ async function renderStrip(system, lineId, stations, color) {
           (t.atStation ? '' : '<div class="train-bar"><i style="width:' +
             Math.round(t.progress * 100) + '%"></i></div>') + '</div>';
       }).join('');
+      const markers = here.map((t) =>
+        '<span class="train-marker" data-train-key="' + esc(t.departedText) +
+        '" title="往' + esc(stations[stations.length - 1].name) + '（推估）">🚇▼</span>').join('');
       return '<div class="strip-row"><div class="strip-rail">' +
         '<div class="strip-dot" style="border-color:' + color + '"></div>' +
-        (i < stations.length - 1 ? '<div class="strip-line" style="background:' + color + '"></div>' : '') +
+        (i < stations.length - 1
+          ? '<div class="strip-line-wrap" data-seg="' + i + '"><div class="strip-line" style="background:' +
+            color + '"></div>' + markers + '</div>'
+          : '') +
         '</div><div class="strip-body"><span class="strip-name clickable" data-open-metro="' +
         esc(system) + ':' + esc(s.StationID) + '" style="cursor:pointer">' + esc(s.name) + '</span>' +
         (arrivingIds.has(s.StationID)
@@ -1510,6 +1651,36 @@ async function renderStrip(system, lineId, stations, color) {
     }).join('') + '</div>' +
     (hasTimetable && !trains.length
       ? '<div class="note">目前推估不到行駛中的列車（可能末班已過或首班未發）。</div>' : '');
+  startStripAnimation(box, stations, animDepartures, animSegments);
+}
+
+/* 平滑行駛動畫：每秒在本機重算推估位置（零 API），transform + 1s linear transition。
+   只動目前路線標記（上限 MAX_TRAIN_MARKERS）；切頁/切路線由 showView/renderStrip 清 timer；
+   分頁隱藏跳過更新、prefers-reduced-motion 不啟動（靜態標記）。 */
+function startStripAnimation(box, stations, departures, segments) {
+  stopStripAnimation();
+  if (!box || !departures.length) return;
+  const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const place = (force) => {
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
+    const trains = capTrains(estimateTrainPositions(stations, departures, segments, nowMin));
+    if (!force && !shouldAnimateStrip({ hidden: document.hidden, reducedMotion: reduced, trainCount: trains.length })) return;
+    const byKey = new Map(trains.map((t) => [t.departedText, t]));
+    box.querySelectorAll('.train-marker').forEach((el) => {
+      const t = byKey.get(el.dataset.trainKey);
+      if (!t) { el.style.display = 'none'; return; }
+      const seg = box.querySelector('[data-seg="' + t.betweenIndex + '"]');
+      if (!seg) { el.style.display = 'none'; return; }
+      if (el.parentElement !== seg) seg.appendChild(el);
+      el.style.display = '';
+      const h = Math.max(0, seg.clientHeight - 22);
+      el.style.transform = 'translate(-50%,' + markerOffsetY(t.atStation ? 0 : t.progress, h) + 'px)';
+    });
+  };
+  place(true); // 初始定位（reduced-motion 也要停在正確推估位置）
+  if (reduced) return;
+  state.stripTimer = setInterval(place, 1000);
 }
 
 /* ===== 地圖 ===== */
