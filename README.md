@@ -1,4 +1,4 @@
-# 雙北捷運 YouBike（v2026.12.12-4）
+# 雙北捷運 YouBike（v2026.12.12-5）
 
 臺北／新北捷運「下一班」＋ YouBike 即時車數的單頁網站，資料來自交通部
 **TDX 運輸資料流通服務平臺**官方 API。與既有雙北公車網站（Taipei-eBus /
@@ -61,10 +61,14 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
 - Bike：`Station / Availability` × 城市 `Taipei / NewTaipei`
 - 參數：僅 `$filter`（限定形式）、`$spatialFilter=nearby(lat,lon,m)`、
   `$top`（1–2000）、`$format`
-- 快取：靜態資料 6 小時、Alert 10 分鐘、LiveBoard 15 秒、YouBike 車數 30 秒；
-  上游 429/5xx 時回 stale 副本（即時資料最多 10 分鐘、靜態最多 1 天），
-  沒有副本才回明確錯誤。TDX token 跨 isolate 快取＋退避重試（比照 `bus-api-tw`
-  已驗證模式）。
+- 快取：靜態資料 6 小時（Frequency/S2STravelTime 24 小時）、Alert 10 分鐘、
+  LiveBoard 15 秒、YouBike 車數 30 秒；上游 429/5xx 時回 stale 副本
+  （即時資料最多 10 分鐘、靜態最多 1 天），沒有副本才回 429＋`Retry-After`。
+  **token 與回應快取走 KV（binding `METRO_CACHE`）跨 isolate 共用**；
+  workers.dev 上 Cache API 存不住（2026-12-13 實證），未綁 KV 時 fallback
+  記憶體＋Cache API 不會壞、但尖峰會撞 TDX 限流。回應標頭 `X-Cache`
+  （HIT/MISS/STALE）＋`X-Cache-Source`（kv/cache-api）可驗證快取是否真生效。
+  即時資料 KV 寫入節流（stale 副本最多每 5 分鐘刷新，省免費 KV 寫入額度）。
 - CORS：只允許 `ALLOWED_ORIGINS`（預設 `https://cpmrm.github.io`）。
 
 ## 部署步驟（Chang 照做即可）
@@ -76,19 +80,27 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
    （要的話連 `worker/`、`test/`）推上去。
 2. **開 GitHub Pages**：repo → Settings → Pages → Source 選 `main` 分支根目錄。
    網址會是 `https://cpmrm.github.io/Taipei-Metro-Bike/`。
-3. **建新 Cloudflare Worker**：Cloudflare 後台 → Workers → Create →
+3. **建 KV**：Cloudflare 後台 → Workers & Pages → KV → Create namespace，
+   名稱填 `metro-cache`。（與公車的 `bus-cache` 分開，不要共用。）
+4. **建新 Cloudflare Worker**：Cloudflare 後台 → Workers → Create →
    名稱填 `metro-bike-api-tw`，把 `worker/src/index.js` 全文貼上並 Deploy。
    （或本機 `cd worker && npx wrangler deploy`。）
-4. **加 Secret 與變數**（在新 Worker 的 Settings → Variables and Secrets）：
+5. **綁 KV**：該 Worker → Settings → Bindings → Add → KV namespace，
+   Variable name 填 `METRO_CACHE`、namespace 選 `metro-cache`，
+   Save and deploy。**沒綁這步快取等於沒做**（Cache API 在 workers.dev 存不住）。
+6. **加 Secret 與變數**（在新 Worker 的 Settings → Variables and Secrets）：
    - Secret：`TDX_CLIENT_ID`、`TDX_CLIENT_SECRET`（用你既有的 TDX 金鑰即可，
      值只貼在 Cloudflare，不要貼進程式或聊天）
    - Variable：`ALLOWED_ORIGINS` = `https://cpmrm.github.io`
-5. **改前端 API 網址那一行**：`index.html` 最上方
+7. **改前端 API 網址那一行**：`index.html` 最上方
    `const API_BASE = 'https://metro-bike-api-tw.example.workers.dev/api';`
    改成你的 Worker 網址（例如
    `https://metro-bike-api-tw.<你的子網域>.workers.dev/api`），commit 上去。
-6. **驗證**：先開 `https://<worker>/health` 應回
-   `{"ok":true,"service":"metro-bike-api-tw"}`，再開 Pages 網站搜「板橋」。
+8. **驗證**：先開 `https://<worker>/health` 應回
+   `{"ok":true,"service":"metro-bike-api-tw"}`；再循序打兩次同一個靜態查詢
+   （如 `/api/metro/Line/TRTC`），第二次應回 `X-Cache: HIT` 且
+   `X-Cache-Source: kv`，才算 KV 真生效；最後開 Pages 網站搜「板橋」，
+   確認頁尾版本與下一班正常、無忙碌橫幅。
 
 ### 本機預覽／測試
 
@@ -97,7 +109,7 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
   畫面會明確標示「示範資料模式」，數字不是真的。
 - 接真實 Worker 本機測：`?api=https://<worker>/api`，並暫時把
   `http://localhost:8000` 加進 Worker 的 `ALLOWED_ORIGINS`，測完移除。
-- 單元測試：`npm test`（Worker mock TDX＋前端純邏輯，27 項）。
+- 單元測試：`npm test`（Worker mock TDX/KV＋前端純邏輯，37 項）。
 
 ## 真實資料驗證（2026-12-12，經已部署 Worker 循序查詢）
 
@@ -138,7 +150,7 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
 
 | 檔案 | 說明 |
 | --- | --- |
-| `index.html` | 前端單檔（v2026.12.12-4） |
+| `index.html` | 前端單檔（v2026.12.12-5） |
 | `manifest.json` / `sw.js` / `icon.svg` | PWA |
 | `worker/src/index.js` / `worker/wrangler.toml` | Cloudflare Worker proxy |
 | `test/worker.test.mjs` / `test/frontend.test.mjs` | 單元測試（`npm test`） |
@@ -184,3 +196,47 @@ Worker 白名單（其餘一律 400/404，不當開放跳板）：
 （`createBusyBannerTracker`）：任一請求重試中顯示重試、全部結束且無失敗
 自動清除、只有最終失敗才留下「自動重試後仍載入失敗」訊息；
 有舊資料可用視同成功清除；背景更新不碰橫幅；並發成功不誤清他人狀態。
+
+## v2026.12.12-5：忙碌常態化根治（Worker 改 KV＋前端橫幅分級）
+
+2026-12-13 23:31 Chang 手機實測：板橋站下一班明明正常，頁面卻掛著
+「資料來源忙碌，自動重試後仍載入失敗」大橫幅。循序打正式 Worker 證實
+StationTimeTable/Station/Line 等回 429 `API rate limit exceeded`，且同 URL
+連打 `X-Cache` 永遠 MISS。根因與同日下午 `bus-api-tw` 事故相同：
+**workers.dev 上 Cache API 存不住**，token 幾乎每次重換＋回應無快取，
+撞 TDX 瞬間限流；前端佇列只能減緩、擋不住跨 isolate 重換 token。
+
+修法：
+
+- **Worker 改 KV 版**（binding `METRO_CACHE`，namespace `metro-cache`）：
+  token 與回應快取走 KV 跨 isolate 共用（條目帶 savedAt/ttl/staleTtl，
+  expirationTtl 對齊 stale 上限）；429/5xx 有 stale 回 stale、沒有才回
+  429＋`Retry-After`；即時資料 KV 寫入節流（stale 副本 5 分鐘刷新一次，
+  省免費額度）；未綁 KV fallback 記憶體＋Cache API 不會壞。
+  Frequency/S2STravelTime 快取拉長到 24 小時。
+- **前端橫幅分級**：全域忙碌橫幅只在主資料失敗（下一班本體/搜尋無結果/
+  詳情主體）時顯示；輔助請求（Frequency/首末班/LiveBoard/附近 YouBike/
+  通告/收藏即時資訊）失敗只在該區塊顯示失敗＋重試，不再嚇人。
+- **YouBike 全量清單壓縮**：站點清單壓成陣列列存 localStorage（約縮到
+  1/3，雙市都存得下，不再配額爆掉每次重打）；附近查詢先載所在城市、
+  邊界地帶才補另一市，首頁不再同時載雙市全量。
+- **站頁少打一發**：Frequency 只在無時刻表方向（文湖線等）才查，
+  有時刻表的站不再每次站頁都打全系統班距。
+
+預期請求數：Worker KV 暖機後靜態查詢幾乎不打 TDX（6–24 小時一發）、
+token 一天約一發；前端站頁冷啟動 3 發（時刻表＋首末班＋LiveBoard，
+Frequency 省下）、暖機只剩 LiveBoard＋附近車數；首頁附近 YouBike
+全量由雙市降為單市（邊界才雙市）。
+部署步驟見上方「部署步驟」3–5（建 KV `metro-cache`、綁 `METRO_CACHE`、
+貼新版 Worker 程式），前端推 GitHub 後確認頁尾 v2026.12.12-5。
+
+### v2026.12.12-5 追加（同版未部署）：行駛動畫＋擁擠度元件預留
+
+- 路線站序條列車標記平滑行駛動畫：每秒在本機以時刻表＋S2STravelTime
+  重算推估位置，transform＋1s linear transition，零新增 API 請求；
+  標記上限 24、切頁/切路線清 timer、分頁隱藏暫停更新、
+  prefers-reduced-motion 靜態定位。UI 明標依時刻表推估、不是即時 GPS。
+- 車廂擁擠度 UI 元件 `renderCrowding(cars)` 預留（高運量 6 節/文湖線
+  4 節、4 等級綠黃橘紅＋人形密度＋文字標籤）；無真實資料時不顯示，
+  不假造；`?demo=1` 顯示示範資料並明標。真實擁擠度待臺北捷運公司
+  API 會員申請核准後接入，申請文件草稿見 `docs/trtc-api-application/`。
